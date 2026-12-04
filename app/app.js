@@ -93,9 +93,42 @@ const $ = id => document.getElementById(id);
 const clean = s => String(s || '').replace(/[<>:"/\\|?*\x00-\x1F]/g, '').replace(/[. ]+$/, '').trim();
 const kitFolder = () => clean(S.kitName) || 'My Drum Kit';
 const tipText = () => S.tip.trim();
-const catName = (c, i) => clean(c.name) || 'Folder ' + (i + 1);
-const catFolder = (c, i) => S.numbering ? `${i + 1} ${catName(c, i)}` : catName(c, i);
-const catLabel = (c, i) => c.name.trim() || 'Folder ' + (i + 1);
+/* ---------- folders inside folders ----------
+   S.cats stays one flat list in on-screen order: each folder is followed by the folders inside it.
+   A folder that sits inside another one has `parent` = that folder's id (top-level folders have none).
+   Numbers ("1 Kicks") count within the folder they're in. */
+const catById = id => S.cats.find(c => c.id === id);
+const parentOf = c => c && c.parent ? catById(c.parent) : null;
+const sibsOf = c => S.cats.filter(x => (x.parent || null) === (c.parent || null));
+const sibIdx = c => Math.max(0, sibsOf(c).indexOf(c));
+const kidsOf = c => S.cats.filter(x => x.parent === c.id);
+function depthOf(c) { let d = 0, p = parentOf(c); while (p && d < 64) { d++; p = parentOf(p); } return d; }
+function descOf(c) { const out = [], walk = p => kidsOf(p).forEach(k => { out.push(k); walk(k); }); walk(c); return out; }
+const ancestorIn = (c, ids) => { let p = parentOf(c), n = 0; while (p && n++ < 64) { if (ids.has(p.id)) return true; p = parentOf(p); } return false; };
+function normTree() { // drops broken links, then puts every folder right after the folder it's in
+  const ids = new Set(S.cats.map(c => c.id));
+  S.cats.forEach(c => { if (c.parent && (!ids.has(c.parent) || c.parent === c.id)) delete c.parent; });
+  S.cats.forEach(c => { const seen = new Set([c.id]); let p = parentOf(c); while (p) { if (seen.has(p.id)) { delete c.parent; break; } seen.add(p.id); p = parentOf(p); } });
+  const out = [], walk = pid => S.cats.filter(c => (c.parent || null) === pid).forEach(c => { out.push(c); walk(c.id); });
+  walk(null);
+  if (out.length === S.cats.length && !out.every((c, i) => c === S.cats[i])) S.cats = out;
+}
+/* moves folders (each with everything inside it) into `parentId` (null = top level), placed before folder `beforeId` (null = at the end) */
+function moveCats(ids, parentId, beforeId) {
+  const roots = S.cats.filter(c => ids.has(c.id) && !ancestorIn(c, ids));
+  if (parentId && roots.some(r => r.id === parentId || ancestorIn(catById(parentId), new Set([r.id])))) return false; // never into itself
+  const group = new Set(); roots.forEach(r => { group.add(r.id); descOf(r).forEach(d => group.add(d.id)); });
+  const moving = S.cats.filter(c => group.has(c.id)), rest = S.cats.filter(c => !group.has(c.id));
+  roots.forEach(r => { if (parentId) r.parent = parentId; else delete r.parent; });
+  let at = beforeId ? rest.findIndex(c => c.id === beforeId) : -1; if (at < 0) at = rest.length;
+  S.cats = [...rest.slice(0, at), ...moving, ...rest.slice(at)];
+  normTree(); return true;
+}
+const catNo = c => sibIdx(c) + 1;
+const catName = c => clean(c.name) || 'Folder ' + catNo(c);
+const catFolder = c => S.numbering ? `${catNo(c)} ${catName(c)}` : catName(c);
+const catLabel = c => c.name.trim() || 'Folder ' + catNo(c);
+const catPath = c => { const p = parentOf(c); return (p ? catPath(p) + ' / ' : '') + catFolder(c); };
 function flColor(hex) {
   if (!hex) return '';
   const h = hex.replace('#', '').toUpperCase(), r = h.slice(0, 2), g = h.slice(2, 4), b = h.slice(4, 6);
@@ -536,11 +569,19 @@ async function buildEntries() {
   add(`${root}/${K}.nfo`, new Blob([nfo({ color: S.kitColorOn ? flColor(S.kitColor) : '', icon: S.kitIcon, bitmap: bc ? 'zimages/banner.png' : '' })]));
   dir(`${root}/${K}`); dir(`${root}/${K}/zimages`);
   if (S.hideImgs) add(`${root}/${K}/zimages.nfo`, new Blob([nfo({ hidden: true })]));
+  // a folder's .nfo sits next to it, and its label image in a "zimages" folder beside that,
+  // so a folder inside another folder gets its picture from the parent folder's own zimages
+  normTree();
+  const top = `${root}/${K}`, pathOf = new Map(), zdirs = new Set([top]);
   for (let i = 0; i < S.cats.length; i++) {
-    const c = S.cats[i], F = catFolder(c, i), base = `${root}/${K}`;
+    const c = S.cats[i], p = parentOf(c), base = p ? pathOf.get(p.id) : top, F = catFolder(c), n = catNo(c), sibN = sibsOf(c).length;
+    pathOf.set(c.id, `${base}/${F}`);
     const lc = await labelCanvas(c, i);
-    if (lc) add(`${base}/zimages/${i + 1}.png`, await toBlob(lc));
-    add(`${base}/${F}.nfo`, new Blob([nfo({ color: c.colorOn ? flColor(c.color) : '', icon: c.icon, bitmap: lc ? `zimages/${i + 1}.png` : '', sort: S.sortGroup ? S.cats.length - i : null })]));
+    if (lc) {
+      if (!zdirs.has(base)) { zdirs.add(base); dir(`${base}/zimages`); if (S.hideImgs) add(`${base}/zimages.nfo`, new Blob([nfo({ hidden: true })])); }
+      add(`${base}/zimages/${n}.png`, await toBlob(lc));
+    }
+    add(`${base}/${F}.nfo`, new Blob([nfo({ color: c.colorOn ? flColor(c.color) : '', icon: c.icon, bitmap: lc ? `zimages/${n}.png` : '', sort: S.sortGroup ? sibN - n + 1 : null })]));
     dir(`${base}/${F}`);
     const used = new Set(), dirs = new Set();
     for (const f of FILES.filter(f => f.cat === c.id)) {
@@ -1090,7 +1131,7 @@ function folderFor(name, rel) {
   c = newCat(TYPE_NAMES[t]);
   // keep a sensible drum-kit order when adding
   const rank = x => { const k = catType(x.name); return k ? TYPE_ORDER.indexOf(k) : 99; };
-  const at = S.cats.findIndex(x => rank(x) > TYPE_ORDER.indexOf(t));
+  const at = S.cats.findIndex(x => !x.parent && rank(x) > TYPE_ORDER.indexOf(t)); // new folders go at the top level
   if (at < 0) S.cats.push(c); else S.cats.splice(at, 0, c);
   return c.id;
 }
@@ -1200,7 +1241,7 @@ if ($('addFiles')) $('addFiles').onchange = e => { addFiles([...e.target.files].
 function folderSelect(cur, withPrompt) {
   const s = el('select');
   if (withPrompt) s.add(new Option('Choose folder…', ''));
-  S.cats.forEach((c, i) => s.add(new Option(catFolder(c, i), c.id)));
+  S.cats.forEach(c => s.add(new Option(' '.repeat(depthOf(c)) + catFolder(c), c.id)));
   s.value = cur || '';
   return s;
 }
@@ -1288,22 +1329,26 @@ function renderCats() {
   const wrap = $('cats');
   const scrolls = {}; wrap.querySelectorAll('ul.flist[data-cat]').forEach(u => { scrolls[u.dataset.cat] = u.scrollTop; });
   wrap.innerHTML = '';
+  normTree();
   S.cats.forEach((c, i) => {
     const mine = FILES.filter(f => f.cat === c.id);
     const open = expanded.has(c.id);
-    const d = el('div', { className: 'folder' + (selectedCats.has(c.id) ? ' selected' : '') }); d.dataset.id = c.id;
+    const dep = depthOf(c), n = catNo(c), sibs = sibsOf(c), kids = kidsOf(c), par = parentOf(c);
+    const d = el('div', { className: 'folder' + (selectedCats.has(c.id) ? ' selected' : '') + (dep ? ' nested' : '') }); d.dataset.id = c.id;
+    d.style.setProperty('--depth', dep);
 
     // summary row
     const ico = el('span', { className: 'ico', innerHTML: iconSVG(c.icon) });
-    const idx = S.numbering ? el('span', { className: 'idx', textContent: i + 1 }) : null;
-    const name = el('input', { type: 'text', className: 'name', value: c.name, placeholder: i === 0 ? 'Folder name, e.g. 808s' : 'Folder name' });
-    name.setAttribute('aria-label', `Folder ${i + 1} name`);
+    const idx = S.numbering ? el('span', { className: 'idx', textContent: n }) : null;
+    const name = el('input', { type: 'text', className: 'name', value: c.name, placeholder: dep ? 'Folder name, e.g. Acapellas' : i === 0 ? 'Folder name, e.g. 808s' : 'Folder name' });
+    name.setAttribute('aria-label', par ? `Folder ${n} in ${catLabel(par)}, name` : `Folder ${n} name`);
     name.oninput = () => { c.name = name.value; schedule(); };
-    const count = el('span', { className: 'count', textContent: mine.length ? `${mine.length} sample${mine.length > 1 ? 's' : ''}` : '' });
+    const cnt = [kids.length ? `${kids.length} folder${kids.length > 1 ? 's' : ''}` : '', mine.length ? `${mine.length} sample${mine.length > 1 ? 's' : ''}` : ''].filter(Boolean).join(' · ');
+    const count = el('span', { className: 'count', textContent: cnt });
     const chev = el('button', { type: 'button', className: 'chev', textContent: '›', title: open ? 'Hide options' : 'More options' });
-    chev.setAttribute('aria-expanded', open); chev.setAttribute('aria-label', `Options for folder ${i + 1}`);
+    chev.setAttribute('aria-expanded', open); chev.setAttribute('aria-label', `Options for folder ${n}`);
     chev.onclick = () => { open ? expanded.delete(c.id) : expanded.add(c.id); renderCats(); schedule(); };
-    const grab = el('div', { className: 'folder-grab', title: 'Drag to reorder' }, ico, idx);
+    const grab = el('div', { className: 'folder-grab', title: 'Drag to move. Drop onto another folder to put it inside.' }, ico, idx);
     grab.addEventListener('pointerdown', ev => startFolderDrag(ev, d));
     d.append(el('div', { className: 'folder-row' }, grab, name, count, chev));
 
@@ -1443,17 +1488,28 @@ function renderCats() {
       const dz = el('div', { className: 'dropzone' }, 'Drop samples here or ', el('label', { className: 'link', htmlFor: fid2, textContent: 'choose files' }), af);
 
       const mk = (txt, fn, cls, dis) => { const b = el('button', { type: 'button', className: 'link' + (cls ? ' ' + cls : ''), textContent: txt, disabled: !!dis }); b.onclick = fn; return b; };
+      const me = new Set([c.id]), k = sibs.indexOf(c);
+      const afterTree = x => { const t = [x, ...descOf(x)], j = S.cats.indexOf(t[t.length - 1]); return S.cats[j + 1] ? S.cats[j + 1].id : null; };
       const acts = el('div', { className: 'folder-actions' },
-        mk('Move up', () => { S.cats.splice(i - 1, 0, S.cats.splice(i, 1)[0]); renderCats(); schedule(); }, '', i === 0),
-        mk('Move down', () => { S.cats.splice(i + 1, 0, S.cats.splice(i, 1)[0]); renderCats(); schedule(); }, '', i === S.cats.length - 1),
+        mk('Move up', () => { moveCats(me, c.parent || null, sibs[k - 1].id); renderCats(); schedule(); }, '', k === 0),
+        mk('Move down', () => { moveCats(me, c.parent || null, afterTree(sibs[k + 1])); renderCats(); schedule(); }, '', k === sibs.length - 1),
+        mk('Add folder inside', () => {
+          const nc = newCat('', c.icon); nc.parent = c.id;
+          const at = S.cats.indexOf(c) + 1 + descOf(c).length; S.cats.splice(at, 0, nc);
+          renderCats(); schedule(); flashCats([nc.id], 'enter');
+          const inp = $('cats').querySelector(`.folder[data-id="${nc.id}"] input.name`); if (inp) inp.focus();
+          setStatus(`Added a folder inside "${catLabel(c)}". Give it a name.`, 'ok');
+        }),
+        par ? mk(`Move out of "${catLabel(par)}"`, () => { moveCats(me, par.parent || null, afterTree(par)); renderCats(); schedule(); flashCats([c.id]); setStatus(`Moved "${catLabel(c)}" out of "${catLabel(par)}".`, 'ok'); }) : null,
         mk('Delete folder', () => {
-          const nm = catName(c, i), n = mine.length;
-          confirmDelete(`Delete "${nm}"?`, n ? `Its ${n} sample${n > 1 ? 's' : ''} won't be deleted, but will need a new folder. You can undo with Ctrl+Z.` : 'You can undo with Ctrl+Z.', 'Delete folder', () => collapseFolders(new Set([c.id]), () => {
-          const n = mine.length, at = S.cats.indexOf(c); if (at >= 0) S.cats.splice(at, 1); expanded.delete(c.id); selectedCats.delete(c.id); updateBulkPanel();
-          FILES.forEach(f => { if (f.cat === c.id) f.cat = null; });
+          const nm = catName(c), inside = descOf(c), all = new Set([c.id, ...inside.map(x => x.id)]), ns = FILES.filter(f => all.has(f.cat)).length;
+          const what = inside.length ? `The ${inside.length} folder${inside.length > 1 ? 's' : ''} inside it will be deleted too. ` : '';
+          confirmDelete(`Delete "${nm}"?`, what + (ns ? `Its ${ns} sample${ns > 1 ? 's' : ''} won't be deleted, but will need a new folder. You can undo with Ctrl+Z.` : 'You can undo with Ctrl+Z.'), 'Delete folder', () => collapseFolders(all, () => {
+          S.cats = S.cats.filter(x => !all.has(x.id)); all.forEach(id => { expanded.delete(id); selectedCats.delete(id); }); updateBulkPanel();
+          FILES.forEach(f => { if (all.has(f.cat)) f.cat = null; });
           if (!S.cats.length) S.cats.push(newCat());
           renderCats(); schedule();
-          setStatus(`Deleted "${catName(c, i)}".` + (n ? ` Its ${n} samples need a new folder.` : ''));
+          setStatus(`Deleted "${nm}".` + (ns ? ` Its ${ns} samples need a new folder.` : ''));
         }));
         }, 'danger'));
 
@@ -1539,6 +1595,7 @@ function enableReorder(ul, catId) {
     addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
   });
 }
+function flashCats(ids, cls = 'flash') { ids.forEach(id => { const f = $('cats').querySelector(`.folder[data-id="${id}"]`); if (f) { f.classList.add(cls); f.addEventListener('animationend', () => f.classList.remove(cls), { once: true }); } }); }
 function enterLast() { const f = $('cats').lastElementChild; if (f) { f.classList.add('enter'); f.addEventListener('animationend', () => f.classList.remove('enter'), { once: true }); } }
 $('addCat').onclick = () => {
   const c = newCat(); S.cats.push(c); renderCats(); enterLast(); schedule();
@@ -1549,6 +1606,7 @@ $('dupCat').onclick = () => {
   const c = newCat(src.name.trim() ? src.name.trim() + ' copy' : '', src.icon);
   c.colorOn = src.colorOn; c.color = src.color; c.img = src.img; c.labelMode = src.labelMode; c.imgH = src.imgH; c.imgMode = src.imgMode; c.imgPos = src.imgPos && { ...src.imgPos };
   if (src.ls) c.ls = JSON.parse(JSON.stringify(src.ls)); // the folder's own label style (font, size, outline, shadow) comes along too
+  if (src.parent) c.parent = src.parent; // the copy sits in the same folder as the original
   S.cats.push(c); renderCats(); enterLast(); schedule();
   const ins = $('cats').querySelectorAll('input.name');
   const last = ins[ins.length - 1]; last.focus(); last.select();
@@ -1944,7 +2002,17 @@ async function makeSnap() {
   fl.querySelectorAll('.fl-snap').forEach(c => { if (c.src) URL.revokeObjectURL(c.src); c.remove(); });
   fl.appendChild(img); fl.classList.add('snap');
 }
+/* folders opened by clicking them in the preview (only there, like clicking a folder in FL's browser; not saved) */
+const flOpen = new Set();
+$('fl').addEventListener('click', e => { // the preview is often a still picture, so the row is found by where the click landed
+  const y = e.clientY, hit = [...$('fl').querySelectorAll('.fl-row[data-id]')].find(r => { const b = r.getBoundingClientRect(); return y >= b.top && y < b.bottom; });
+  if (!hit) return;
+  const id = hit.dataset.id;
+  if (flOpen.has(id)) { flOpen.delete(id); S.cats.forEach(c => { if (ancestorIn(c, new Set([id]))) flOpen.delete(c.id); }); } else flOpen.add(id);
+  schedule();
+});
 async function renderPreview() {
+  normTree();
   const my = ++ver; save(); if (!PREVIEW) histSoon();
   $('sizeVal').textContent = S.size + ' px';
   $('outlineVal').textContent = S.outline ? S.outline + ' px' : 'Off'; $('shadowVal').textContent = +S.shadow ? S.shadow + ' px' : 'Off';
@@ -1982,7 +2050,7 @@ async function renderPreview() {
     const t = el('span', { textContent: text }); if (color) t.style.color = color;
     const r = el('div', { className: 'fl-row' }, el('span', { innerHTML: iconSVG(icon, z, color), style: 'display:inline-flex;gap:3px;align-items:center' }), t);
     r.style.cssText += `padding-left:${indent}px;font-size:${13 * z}px;height:${22 * z}px`;
-    fl.appendChild(r);
+    fl.appendChild(r); return r;
   };
   const img = (cv, indent) => {
     if (!cv) return;
@@ -1995,35 +2063,50 @@ async function renderPreview() {
   const en = S.bannerMode === 'text' ? { img: !!bgImg && $('bannerSec').open, title: $('kitSec').open, tag: $('tagSec').open } : {};
   if (bc && (en.img || en.title || en.tag)) fl.appendChild(buildBannerEditor(bc, bgImg, 30 * z, z, gap, en)); else img(bc, 30 * z);
   S.cats.forEach((c, i) => {
-    row(c.icon, catFolder(c, i), c.colorOn ? c.color : '', 26 * z);
-    if (labels[i] && lblImgs[i] && expanded.has(c.id) && c.imgMode !== 'original') fl.appendChild(buildLabelEditor(labels[i], lblImgs[i], c, 48 * z, z, gap)); else img(labels[i], 48 * z);
+    // like FL's browser: folders inside a folder only show once that folder is clicked open in the preview
+    for (let p = parentOf(c); p; p = parentOf(p)) if (!flOpen.has(p.id)) return;
+    const dd = depthOf(c) * 18 * z; // an opened folder's folders sit one step further in
+    const r = row(c.icon, catFolder(c), c.colorOn ? c.color : '', 26 * z + dd);
+    if (kidsOf(c).length) r.dataset.id = c.id;
+    if (labels[i] && lblImgs[i] && expanded.has(c.id) && c.imgMode !== 'original') fl.appendChild(buildLabelEditor(labels[i], lblImgs[i], c, 48 * z + dd, z, gap)); else img(labels[i], 48 * z + dd);
   });
 
   const sideEl = document.querySelector('.side'); sideEl.classList.remove('tall'); if (sideEl.offsetHeight > innerHeight - 48) sideEl.classList.add('tall');
   const placed = FILES.filter(f => f.cat), bytes = placed.reduce((a, f) => a + f.file.size, 0), un = FILES.length - placed.length;
   $('summary').textContent = `${S.cats.length} folder${S.cats.length === 1 ? '' : 's'} · ${placed.length} sample${placed.length === 1 ? '' : 's'}` + (bytes ? ` · ${fmtBytes(bytes)}` : '') + (un ? ` · ${un} unsorted` : '') + (FILES.length ? '' : ' — drop samples anywhere to start');
-  const names = S.cats.map((c, i) => catFolder(c, i).toLowerCase()), dup = names.find((n, i) => names.indexOf(n) !== i);
-  if (dup) setStatus(`Two folders are named "${dup}". Rename one so they don't merge.`, 'err');
+  const names = S.cats.map(c => catPath(c).toLowerCase()), dupAt = names.findIndex((n, i) => names.indexOf(n) !== i);
+  if (dupAt >= 0) { const dc = S.cats[dupAt], dp = parentOf(dc); setStatus(`Two folders ${dp ? `in "${catLabel(dp)}" ` : ''}are named "${catFolder(dc)}". Rename one so they don't merge.`, 'err'); }
   snapSoon();
 }
 
-/* ---------- drag a folder by its handle to reorder ----------
-   Works with mixed row heights (an expanded folder slides as one block). */
+/* ---------- drag a folder by its handle: reorder it, or drop it into another folder ----------
+   The picked-up folder (or every selected folder), with the folders inside it, lifts and follows the pointer,
+   and the other folders slide out of the way to open a gap where it will land.
+   - aim its name at the middle of another folder's name: that folder lights up and nothing slides;
+     letting go puts the dragged folders inside it
+   - keep going past that middle part: the folder slides out of the way as usual, and the gap opens on its other side
+   - in a gap, move the pointer left or right to choose how far in it lands (out of a folder, or into it)
+   Esc cancels. */
+const INDENT = 22; // px per level in the folder list (matches the CSS)
 function startFolderDrag(e, item) {
   if (e.button !== 0) return;
   e.preventDefault();
-  const wrap = $('cats'), items = [...wrap.children], from = items.indexOf(item);
+  const wrap = $('cats'), items = [...wrap.children].filter(x => x.classList.contains('folder')), from = items.indexOf(item);
   if (from < 0 || items.length < 2) return;
-  // dragging a selected folder carries every selected folder with it
-  const groupIdx = selectedCats.size > 1 && selectedCats.has(item.dataset.id)
-    ? items.map((x, i) => i).filter(i => selectedCats.has(items[i].dataset.id)) : [from];
+  const catOf = i => catById(items[i].dataset.id), id = item.dataset.id;
+  // dragging a selected folder carries every selected folder with it, and each brings the folders inside it
+  const ids = selectedCats.size > 1 && selectedCats.has(id) ? new Set(selectedCats) : new Set([id]);
+  const groupIdx = items.map((x, i) => i).filter(i => { const c = catOf(i); return c && (ids.has(c.id) || ancestorIn(c, ids)); });
   const inGroup = new Set(groupIdx), rest = items.map((x, i) => i).filter(i => !inGroup.has(i));
-  const rects = items.map(x => { const r = x.getBoundingClientRect(); return { top: r.top + scrollY, h: r.height, mid: r.top + scrollY + r.height / 2 }; });
+  if (!rest.length || !groupIdx.includes(from)) return;
+  const roots = S.cats.filter(c => ids.has(c.id) && !ancestorIn(c, ids));
+  const rootOf = c => { let r = null; for (let p = c; p; p = parentOf(p)) if (ids.has(p.id)) r = p; return r || c; };
+  const rects = items.map(x => { const r = x.getBoundingClientRect(); return { top: r.top + scrollY, h: r.height, hh: x.querySelector('.folder-row').getBoundingClientRect().height }; });
   const base = rects[0].top, listBottom = rects[items.length - 1].top + rects[items.length - 1].h;
-  const Hg = groupIdx.reduce((a, i) => a + rects[i].h, 0);
-  const y0 = e.pageY;
+  const x0 = e.pageX, y0 = e.pageY, d0 = depthOf(catOf(from));
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let dragging = false, slot = rest.filter(i => i < from).length;
+  const hintRow = item.querySelector('.folder-row');
+  let dragging = false, slot = rest.filter(i => i < from).length, into = -1, target = null, lit = null, plit = null, lastX = x0, cdy = 0;
   // final top of every row if the group were dropped at `slot` (= number of other folders above it)
   const layout = sl => {
     const tops = {}; let y = base;
@@ -2032,38 +2115,97 @@ function startFolderDrag(e, item) {
     if (sl >= rest.length) groupIdx.forEach(put);
     return tops;
   };
+  // which folder a gap at `sl` puts it in: right under a folder that has folders inside = first one inside it;
+  // otherwise the pointer's left/right position picks the level, between the folders above and below
+  const gapTarget = (sl, x) => {
+    const a = sl > 0 ? catOf(rest[sl - 1]) : null, b = sl < rest.length ? catOf(rest[sl]) : null;
+    if (!a) return { parent: null, depth: 0 };
+    if (b && b.parent === a.id) return { parent: a.id, depth: depthOf(a) + 1 };
+    const dmax = depthOf(a), dmin = b ? depthOf(b) : 0;
+    const d = Math.max(dmin, Math.min(dmax, d0 + Math.round((x - x0) / INDENT)));
+    let anc = a; while (anc && depthOf(anc) > d) anc = parentOf(anc);
+    return { parent: anc ? anc.parent || null : null, depth: d };
+  };
+  const mark = (old, el2, cls) => { if (old && old !== el2) old.classList.remove(cls); if (el2) el2.classList.add(cls); return el2; };
+  const place = (tops, tg, ty) => { // group rows: follow the pointer (ty) or go to their spot; stepped in to the level they'll land at
+    groupIdx.forEach(i => {
+      const dx = (tg.depth - depthOf(rootOf(catOf(i)))) * INDENT;
+      items[i].style.transform = `translate(${dx}px,${ty == null ? tops[i] - rects[i].top : ty}px)`;
+    });
+  };
   const move = ev => {
-    const dy = ev.pageY - y0;
+    const dy = ev.pageY - y0; lastX = ev.pageX;
     if (!dragging) {
-      if (Math.abs(dy) < 5) return;
+      if (Math.abs(dy) < 5 && Math.abs(ev.pageX - x0) < 5) return;
       dragging = true; wrap.classList.add('reordering');
       groupIdx.forEach(i => items[i].classList.add('lifted'));
     }
     ev.preventDefault();
-    const cur = rects[from].mid + dy;
-    slot = rest.filter(i => rects[i].mid < cur).length;
     const gTop = Math.min(...groupIdx.map(i => rects[i].top)), gBot = Math.max(...groupIdx.map(i => rects[i].top + rects[i].h));
-    const cdy = Math.max(base - gTop, Math.min(listBottom - gBot, dy));
-    groupIdx.forEach(i => { items[i].style.transform = `translateY(${cdy}px)`; });
-    const tops = layout(slot);
-    rest.forEach(i => { const sh = tops[i] - rects[i].top; items[i].style.transform = sh ? `translateY(${sh}px)` : ''; });
+    cdy = Math.max(base - gTop, Math.min(listBottom - gBot, dy));
+    // the middle of the dragged folder's name row, checked against the list as it looks right now.
+    // It follows the pointer even past the ends of the list, so you can always drag to the very top or bottom
+    const cur = rects[from].top + rects[from].hh / 2 + dy;
+    let tops = layout(slot); into = -1;
+    const first = tops[rest[0]], lastI = rest[rest.length - 1];
+    if (cur < first) slot = 0;
+    else if (cur >= tops[lastI] + rects[lastI].h) slot = rest.length;
+    else for (let k = 0; k < rest.length; k++) {
+      const i = rest[k], t = tops[i];
+      if (cur < t || cur >= t + rects[i].h) continue;
+      const rel = cur - t, hh = rects[i].hh;
+      if (rel < hh * .3) slot = k;           // top edge: the gap opens above it
+      else if (rel < hh * .7) into = i;      // middle of its name: drop inside it
+      else slot = k + 1;                     // past the middle: it slides out of the way
+      break;
+    }
+    tops = layout(slot);
+    const t = into >= 0 ? catOf(into) : null;
+    target = t ? { parent: t.id, depth: depthOf(t) + 1 } : gapTarget(slot, lastX);
+    rest.forEach(i => { const sh = tops[i] - rects[i].top; items[i].style.transform = Math.abs(sh) > .5 ? `translateY(${sh}px)` : ''; });
+    place(tops, target, cdy);
+    wrap.classList.toggle('dropping-into', !!t);
+    lit = mark(lit, t ? items[into] : null, 'drop-into');
+    const p = target.parent ? catById(target.parent) : null, wasIn = roots.some(r => r.parent);
+    plit = mark(plit, !t && p ? wrap.querySelector(`.folder[data-id="${p.id}"]`) : null, 'drop-parent');
+    const what = roots.length > 1 ? `${roots.length} folders` : '';
+    hintRow.dataset.hint = t ? `Put ${what ? what + ' ' : ''}inside "${catLabel(t)}"` : p ? `Inside "${catLabel(p)}"` : wasIn ? 'Out of the folder' : '';
     if (ev.clientY < 70) scrollBy(0, -12);
     else if (ev.clientY > innerHeight - 70) scrollBy(0, 12);
   };
-  const up = () => {
-    removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
+  const finish = drop => {
+    removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', cancel); removeEventListener('keydown', key, true);
     if (!dragging) return;
-    const tops = layout(slot);
-    groupIdx.forEach(i => { items[i].classList.remove('lifted'); items[i].classList.add('settling'); items[i].style.transform = `translateY(${tops[i] - rects[i].top}px)`; });
+    mark(lit, null, 'drop-into'); mark(plit, null, 'drop-parent'); delete hintRow.dataset.hint; wrap.classList.remove('dropping-into');
+    groupIdx.forEach(i => { items[i].classList.remove('lifted'); items[i].classList.add('settling'); });
+    if (!drop) { // glide back where it was
+      items.forEach(x => { x.style.transform = ''; });
+      setTimeout(() => { wrap.classList.remove('reordering'); renderCats(); }, reduce ? 0 : 240);
+      return;
+    }
+    let sl = slot, tg = target;
+    if (into >= 0) { // dropped inside a folder: it lands after everything already in that folder
+      const t = catOf(into), sub = new Set(descOf(t).map(c => c.id));
+      let k = rest.indexOf(into); while (k + 1 < rest.length && sub.has(items[rest[k + 1]].dataset.id)) k++;
+      sl = k + 1; tg = { parent: t.id, depth: depthOf(t) + 1 };
+    }
+    const tops = layout(sl);
+    rest.forEach(i => { const sh = tops[i] - rects[i].top; items[i].style.transform = Math.abs(sh) > .5 ? `translateY(${sh}px)` : ''; });
+    place(tops, tg, null);
     setTimeout(() => {
       wrap.classList.remove('reordering');
-      const order = [...rest.slice(0, slot), ...groupIdx, ...rest.slice(slot)];
-      const cats = order.map(i => S.cats.find(c => c.id === items[i].dataset.id));
-      if (cats.every(Boolean) && cats.length === S.cats.length) S.cats = cats;
+      const before = sl < rest.length ? items[rest[sl]].dataset.id : null, was = roots.map(r => r.parent || '').join();
+      const ok = moveCats(ids, tg.parent, before);
       renderCats(); schedule();
+      if (!ok) return;
+      const now = roots.map(r => r.parent || '').join(), p = tg.parent ? catById(tg.parent) : null;
+      const names = roots.length > 1 ? `${roots.length} folders` : `"${catLabel(roots[0])}"`;
+      if (now !== was) { setStatus(p ? `Put ${names} inside "${catLabel(p)}".` : `Moved ${names} out to the top level.`, 'ok'); flashCats(roots.map(r => r.id)); }
     }, reduce ? 0 : 240);
   };
-  addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
+  const up = () => finish(true), cancel = () => finish(false);
+  const key = ev => { if (ev.key === 'Escape' && dragging) { ev.stopPropagation(); finish(false); } };
+  addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', cancel); addEventListener('keydown', key, true);
 }
 
 /* ---------- drag a box on the background to select folders ---------- */
@@ -2240,13 +2382,15 @@ const eachSel = fn => { let n = 0; S.cats.forEach(c => { if (selectedCats.has(c.
     imgDone();
   });
   $('bulkDelete').onclick = () => {
-    const ids0 = new Set(selectedCats); if (!ids0.size) return;
-    const cnt = FILES.filter(f => ids0.has(f.cat)).length, k = ids0.size;
-    confirmDelete(`Delete ${k} folder${k > 1 ? 's' : ''}?`, cnt ? `The ${cnt} sample${cnt > 1 ? 's' : ''} in ${k > 1 ? 'them' : 'it'} won't be deleted, but will need a new folder. You can undo with Ctrl+Z.` : 'You can undo with Ctrl+Z.', k > 1 ? 'Delete folders' : 'Delete folder', doBulkDelete);
+    const ids0 = withInside(selectedCats); if (!ids0.size) return;
+    const cnt = FILES.filter(f => ids0.has(f.cat)).length, k = selectedCats.size, extra = ids0.size - k;
+    confirmDelete(`Delete ${k} folder${k > 1 ? 's' : ''}?`, (extra ? `The ${extra} folder${extra > 1 ? 's' : ''} inside ${k > 1 ? 'them' : 'it'} will be deleted too. ` : '') + (cnt ? `The ${cnt} sample${cnt > 1 ? 's' : ''} in ${k > 1 ? 'them' : 'it'} won't be deleted, but will need a new folder. You can undo with Ctrl+Z.` : 'You can undo with Ctrl+Z.'), k > 1 ? 'Delete folders' : 'Delete folder', doBulkDelete);
   };
-  const doBulkDelete = () => collapseFolders(new Set(selectedCats), () => {
-    const ids = new Set(selectedCats); if (!ids.size) return;
-    const n = ids.size; let moved = 0;
+  // a selected folder takes the folders inside it along
+  const withInside = sel => new Set(S.cats.filter(c => sel.has(c.id) || ancestorIn(c, sel)).map(c => c.id));
+  const doBulkDelete = () => collapseFolders(withInside(selectedCats), () => {
+    const ids = withInside(selectedCats); if (!ids.size) return;
+    const n = selectedCats.size; let moved = 0;
     FILES.forEach(f => { if (ids.has(f.cat)) { f.cat = null; moved++; } });
     S.cats = S.cats.filter(c => !ids.has(c.id));
     ids.forEach(id => expanded.delete(id));
